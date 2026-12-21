@@ -1199,6 +1199,39 @@ static SDispatchResult vkb(std::string in) {
         };
     }
 
+    // Exercise XKB key actions, not explicit modifier masks from an input method.
+    const auto toggleCaps = [](IKeyboard& keyboard) {
+        keyboard.updateXkbStateWithKey(KEY_CAPSLOCK + 8, true);
+        keyboard.updateXkbStateWithKey(KEY_CAPSLOCK + 8, false);
+    };
+    const auto capsLocked = [](const IKeyboard& keyboard) { return xkb_state_mod_name_is_active(keyboard.m_xkbState, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) == 1; };
+
+    const bool INITIAL = capsLocked(*tkb0);
+    const bool VIRTUAL = capsLocked(*vkb0);
+    tkb1->updateXkbStateWithKey(KEY_LEFTSHIFT + 8, true);
+    const auto  HELD = tkb1->m_modifiersState.depressed;
+    CScopeGuard restore([&] {
+        tkb1->updateXkbStateWithKey(KEY_LEFTSHIFT + 8, false);
+        if (capsLocked(*tkb0) != INITIAL)
+            toggleCaps(*tkb0);
+    });
+
+    toggleCaps(*tkb0);
+    if (capsLocked(*tkb0) == INITIAL || capsLocked(*tkb1) == INITIAL || capsLocked(*vkb0) != VIRTUAL)
+        return {.success = false, .error = "Caps Lock should toggle on both physical keyboards only"};
+    if (!HELD || tkb1->m_modifiersState.depressed != HELD)
+        return {.success = false, .error = "Sharing Caps Lock released Shift on the other keyboard"};
+
+    auto added = CTestKeyboard::create(false);
+    Input::mgr()->newKeyboard(added);
+    CScopeGuard removeAdded([&] { added->destroy(); });
+    if (capsLocked(*added) == INITIAL)
+        return {.success = false, .error = "A new keyboard did not inherit Caps Lock"};
+
+    toggleCaps(*added);
+    if (capsLocked(*tkb0) != INITIAL || capsLocked(*tkb1) != INITIAL || capsLocked(*added) != INITIAL)
+        return {.success = false, .error = "One press on the new keyboard should toggle Caps Lock back on all physical keyboards"};
+
     return {};
 }
 

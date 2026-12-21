@@ -38,6 +38,8 @@ class IKeyboard : public IHID {
         uint32_t latched   = 0;
         uint32_t locked    = 0;
         uint32_t group     = 0;
+        // Only key actions toggle shared locks. Explicit modifier masks stay local.
+        uint32_t locksChangedByKey = 0;
     };
 
     struct {

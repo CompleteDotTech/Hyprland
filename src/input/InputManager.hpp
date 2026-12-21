@@ -283,6 +283,8 @@ namespace Input {
         SP<CTabletTool>    ensureTabletToolPresent(SP<Aquamarine::ITabletTool>);
 
         void               applyConfigToKeyboard(SP<IKeyboard>);
+        void               applyCapsLock(IKeyboard& keyboard) const;
+        void               shareCapsLock(IKeyboard& source, uint32_t changedLocks);
 
         // this will be set after a refocus()
         WP<CWLSurfaceResource> m_foundSurfaceToFocus;
@@ -345,7 +347,8 @@ namespace Input {
         bool                  shareKeyFromAllKBs(uint32_t key, bool pressed);
         Input::ModifierMask   shareModsFromAllKBs(Input::ModifierMask mask);
         std::vector<uint32_t> m_pressed;
-        Input::ModifierMask   m_lastMods = Input::HL_MODIFIER_NONE;
+        Input::ModifierMask   m_lastMods   = Input::HL_MODIFIER_NONE;
+        bool                  m_capsLocked = false;
 
         friend class Desktop::View::CWLSurface;
         friend class ::CWorkspaceSwipeGesture;

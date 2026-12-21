@@ -3,6 +3,7 @@
 #include "../Compositor.hpp"
 #include <aquamarine/output/Output.hpp>
 #include <cstdint>
+#include <limits>
 #include <hyprutils/math/Vector2D.hpp>
 #include <ranges>
 #include <algorithm>
@@ -1192,6 +1193,37 @@ void CInputManager::newVirtualKeyboard(SP<CVirtualKeyboardV1Resource> keyboard) 
     LOG(Log::DEBUG, "New virtual keyboard created at {:x}", rc<uintptr_t>(PNEWKEYBOARD.get()));
 }
 
+static xkb_mod_mask_t sharedCapsLockMask(IKeyboard& keyboard) {
+    if (!keyboard.m_enabled || !keyboard.m_allowed || keyboard.isVirtual() || !keyboard.shareStates() || !keyboard.m_xkbState || !keyboard.m_xkbKeymap)
+        return 0;
+
+    const auto INDEX = xkb_keymap_mod_get_index(keyboard.m_xkbKeymap, XKB_MOD_NAME_CAPS);
+    return INDEX < std::numeric_limits<xkb_mod_mask_t>::digits ? xkb_mod_mask_t{1} << INDEX : 0;
+}
+
+void CInputManager::applyCapsLock(IKeyboard& keyboard) const {
+    const auto MASK = sharedCapsLockMask(keyboard);
+    if (!MASK)
+        return;
+
+    // Change only Lock in this keymap, without sending another modifier event
+    // or disturbing held keys, other locks or the current layout.
+    xkb_state_update_latched_locked(keyboard.m_xkbState, 0, 0, false, 0, MASK, m_capsLocked ? MASK : 0, false, 0);
+    keyboard.updateModifiersState();
+}
+
+void CInputManager::shareCapsLock(IKeyboard& source, uint32_t changedLocks) {
+    const auto MASK = sharedCapsLockMask(source);
+    if (!(changedLocks & MASK))
+        return;
+
+    m_capsLocked = (source.m_modifiersState.locked & MASK) != 0;
+    for (const auto& other : m_keyboards) {
+        if (other.get() != &source)
+            applyCapsLock(*other);
+    }
+}
+
 void CInputManager::setupKeyboard(SP<IKeyboard> keeb) {
     static auto PDPMS = CConfigValue<Config::BOOL>("misc:key_press_enables_dpms");
 
@@ -1219,8 +1251,11 @@ void CInputManager::setupKeyboard(SP<IKeyboard> keeb) {
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
     });
 
-    keeb->m_keyboardEvents.modifiers.listenStatic([this, keeb = keeb.get()] {
+    keeb->m_keyboardEvents.modifiers.listenStatic([this, keeb = keeb.get()](const IKeyboard::SModifiersEvent& event) {
         auto PKEEB = keeb->m_self.lock();
+
+        if (event.locksChangedByKey)
+            shareCapsLock(*PKEEB, event.locksChangedByKey);
 
         onKeyboardMod(PKEEB);
 
@@ -1292,6 +1327,7 @@ void CInputManager::applyConfigToKeyboard(SP<IKeyboard> pKeyboard) {
         pKeyboard->m_deviceTags.emplace(std::string_view(tagString));
     }
 
+    const bool WASENABLED          = pKeyboard->m_enabled && pKeyboard->m_allowed;
     pKeyboard->m_enabled           = ENABLED;
     pKeyboard->m_resolveBindsBySym = RESOLVEBINDSBYSYM;
     pKeyboard->m_allowBinds        = ALLOWBINDS;
@@ -1317,6 +1353,10 @@ void CInputManager::applyConfigToKeyboard(SP<IKeyboard> pKeyboard) {
                     return;
 
                 k->m_allowed = r->result() == PERMISSION_RULE_ALLOW_MODE_ALLOW;
+                if (k->m_allowed && k->m_enabled && Input::mgr()) {
+                    Input::mgr()->applyCapsLock(*k.lock());
+                    k->updateLEDs();
+                }
             });
         }
     } else
@@ -1327,6 +1367,10 @@ void CInputManager::applyConfigToKeyboard(SP<IKeyboard> pKeyboard) {
             MODEL == pKeyboard->m_currentRules.model && LAYOUT == pKeyboard->m_currentRules.layout && VARIANT == pKeyboard->m_currentRules.variant &&
             OPTIONS == pKeyboard->m_currentRules.options && FILEPATH == pKeyboard->m_xkbFilePath) {
             LOG(Log::DEBUG, "Not applying config to keyboard, it did not change.");
+            if (!WASENABLED && pKeyboard->m_enabled && pKeyboard->m_allowed) {
+                applyCapsLock(*pKeyboard);
+                pKeyboard->updateLEDs();
+            }
             return;
         }
     } catch (std::exception& e) {
@@ -1339,6 +1383,7 @@ void CInputManager::applyConfigToKeyboard(SP<IKeyboard> pKeyboard) {
     pKeyboard->m_numlockOn   = NUMLOCKON;
     pKeyboard->m_xkbFilePath = FILEPATH;
     pKeyboard->setKeymap(IKeyboard::SStringRuleNames{LAYOUT, MODEL, VARIANT, OPTIONS, RULES});
+    applyCapsLock(*pKeyboard);
 
     const auto LAYOUTSTR = pKeyboard->getActiveLayout();
 
