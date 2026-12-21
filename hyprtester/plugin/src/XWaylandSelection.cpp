@@ -4,6 +4,10 @@
 #include <src/xwayland/Dnd.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <array>
+#include <memory>
+#include <fcntl.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
 
 // Use the real WM selections without adding a production test API.
 #ifndef NO_XWAYLAND
@@ -117,6 +121,120 @@ namespace XWaylandSelection {
 #endif
     }
 
+    static std::string runTransferTest() {
+#ifdef NO_XWAYLAND
+        return "XWayland selection test requires XWayland support";
+#else
+        using Hyprutils::OS::CFileDescriptor;
+
+        if (!XWayland::xwayland() || !XWayland::xwayland()->m_wm)
+            return "XWayland selection test requires a ready XWM";
+
+        // Deliver real pipe and timer events without dispatching the compositor's loop.
+        const std::unique_ptr<wl_event_loop, decltype(&wl_event_loop_destroy)> LOOP(wl_event_loop_create(), wl_event_loop_destroy);
+        if (!LOOP)
+            return "could not create test loop";
+        auto&                         wm        = *XWayland::xwayland()->m_wm;
+        auto&                         selection = wm.m_clipboard;
+        auto                          original  = std::move(selection.transfers);
+        Hyprutils::Utils::CScopeGuard restore([&] { selection.transfers = std::move(original); });
+
+        auto*                         conn         = wm.getConnection();
+        const auto                    NEW_TRANSFER = [&](CFileDescriptor& reader) -> xcb_window_t {
+            int pipeFDs[2] = {};
+            if (pipe2(pipeFDs, O_CLOEXEC | O_NONBLOCK) < 0)
+                return XCB_WINDOW_NONE;
+
+            reader            = CFileDescriptor{pipeFDs[0]};
+            auto t            = makeUnique<XWayland::SXTransfer>(selection);
+            t->wlFD           = CFileDescriptor{pipeFDs[1]};
+            t->incomingWindow = xcb_generate_id(conn);
+            xcb_create_window(conn, XCB_COPY_FROM_PARENT, t->incomingWindow, selection.window, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, 0, nullptr);
+            if (!t->watch(LOOP.get()))
+                return XCB_WINDOW_NONE;
+
+            return selection.transfers.emplace_back(std::move(t))->incomingWindow;
+        };
+
+        CFileDescriptor first, second;
+        const auto      FIRST  = NEW_TRANSFER(first);
+        const auto      SECOND = NEW_TRANSFER(second);
+        if (!FIRST || !SECOND)
+            return "could not start concurrent conversions";
+
+        xcb_selection_notify_event_t reply = {};
+        reply.selection                    = XWayland::HYPRATOMS["CLIPBOARD"];
+        reply.requestor                    = SECOND;
+        wm.handleSelectionNotify(&reply);
+        char byte = 0;
+        if (!selection.incomingTransfer(FIRST) || selection.incomingTransfer(SECOND) || read(second.get(), &byte, 1) != 0)
+            return "failed conversion must close only its own pipe";
+
+        first.reset();
+        wl_event_loop_dispatch(LOOP.get(), 0);
+        if (!selection.transfers.empty())
+            return "reader disconnect before SelectionNotify left a transfer behind";
+
+        const auto STALLED = NEW_TRANSFER(first);
+        if (!STALLED || wl_event_source_timer_update(selection.incomingTransfer(STALLED)->timeoutSource, 1) < 0)
+            return "could not arm transfer timeout";
+        wl_event_loop_dispatch(LOOP.get(), 100);
+        if (!selection.transfers.empty() || read(first.get(), &byte, 1) != 0)
+            return "stalled transfer did not expire";
+
+        const auto INCR = NEW_TRANSFER(first);
+        if (!INCR || !NEW_TRANSFER(second))
+            return "could not start INCR transfer";
+        reply.requestor     = INCR;
+        reply.property      = XWayland::HYPRATOMS["_WL_SELECTION"];
+        const uint32_t SIZE = 1;
+        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, INCR, reply.property, XWayland::HYPRATOMS["INCR"], 32, 1, &SIZE);
+        wm.handleSelectionNotify(&reply);
+        selection.cancelPendingIncoming();
+        auto* transfer = selection.incomingTransfer(INCR);
+        if (!transfer || !transfer->incremental || selection.transfers.size() != 1 || read(second.get(), &byte, 1) != 0)
+            return "cancellation should preserve an in-progress INCR transfer";
+
+        // Hold the next INCR chunk in the X property until the Wayland pipe drains.
+        std::array<char, 4096> data = {};
+        while (write(transfer->wlFD.get(), data.data(), data.size()) > 0) {
+            ;
+        }
+        xcb_property_notify_event_t prop = {};
+        prop.atom                        = reply.property;
+        prop.window                      = INCR;
+        prop.state                       = XCB_PROPERTY_NEW_VALUE;
+        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, INCR, prop.atom, XCB_ATOM_STRING, 8, SIZE, "x");
+        wm.handleSelectionPropertyNotify(&prop);
+        const auto                                                       COOKIE = xcb_get_property(conn, false, INCR, prop.atom, XCB_GET_PROPERTY_TYPE_ANY, 0, 1);
+        const std::unique_ptr<xcb_get_property_reply_t, decltype(&free)> HELD(xcb_get_property_reply(conn, COOKIE, nullptr), free);
+        if (!HELD || xcb_get_property_value_length(HELD.get()) != 1)
+            return "INCR acknowledged before the reader had space";
+        while (read(first.get(), data.data(), data.size()) > 0) {
+            ;
+        }
+        wl_event_loop_dispatch(LOOP.get(), 0);
+        if (read(first.get(), &byte, 1) != 1 || byte != 'x')
+            return "INCR payload did not resume on the writable pipe";
+
+        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, INCR, prop.atom, XCB_ATOM_STRING, 8, 0, nullptr);
+        wm.handleSelectionPropertyNotify(&prop);
+        if (!selection.transfers.empty() || read(first.get(), &byte, 1) != 0)
+            return "INCR terminator did not close the pipe";
+        return {};
+#endif
+    }
+
+    static int luaExpectTransfers(lua_State* L) {
+        {
+            const auto ERROR = runTransferTest();
+            if (ERROR.empty())
+                return 0;
+            lua_pushstring(L, ERROR.c_str());
+        }
+        return lua_error(L);
+    }
+
     static int luaExpectSelectionGuard(lua_State* L) {
         const auto NAME = luaL_checkstring(L, 1);
         luaL_checktype(L, 2, LUA_TBOOLEAN);
@@ -132,6 +250,8 @@ namespace XWaylandSelection {
     }
 
     void registerFunctions() {
+        if (!HyprlandAPI::addLuaFunction(PHANDLE, "test", "expect_xwayland_transfers", luaExpectTransfers))
+            LOG(Log::ERR, "hyprtester plugin: failed to register hl.plugin.test.expect_xwayland_transfers");
         if (!HyprlandAPI::addLuaFunction(PHANDLE, "test", "expect_xwayland_selection_guard", luaExpectSelectionGuard))
             LOG(Log::ERR, "hyprtester plugin: failed to register hl.plugin.test.expect_xwayland_selection_guard");
     }

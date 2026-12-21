@@ -1,6 +1,7 @@
 #ifndef NO_XWAYLAND
 
 #include "XWayland.hpp"
+#include "../Compositor.hpp"
 #include "../defines.hpp"
 #include "XDataSource.hpp"
 
@@ -72,11 +73,20 @@ void CXDataSource::send(const std::string& mime, CFileDescriptor fd) {
 
     LOG(Log::DEBUG, "[XDataSource] send with mime {} to fd {}", mime, fd.get());
 
+    const int FLAGS = fcntl(fd.get(), F_GETFL);
+    if (FLAGS < 0 || fcntl(fd.get(), F_SETFL, FLAGS | O_NONBLOCK) < 0 || fcntl(fd.get(), F_SETFD, FD_CLOEXEC) < 0)
+        return;
+
     auto transfer            = makeUnique<SXTransfer>(m_selection);
+    transfer->wlFD           = std::move(fd);
+    transfer->ownerWindow    = m_selection.owner;
     transfer->incomingWindow = xcb_generate_id(XWayland::xwayland()->m_wm->getConnection());
     const uint32_t MASK      = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     xcb_create_window(XWayland::xwayland()->m_wm->getConnection(), XCB_COPY_FROM_PARENT, transfer->incomingWindow, XWayland::xwayland()->m_wm->m_screen->root, 0, 0, 10, 10, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, XWayland::xwayland()->m_wm->m_screen->root_visual, XCB_CW_EVENT_MASK, &MASK);
+
+    if (!transfer->watch(Core::compositor()->m_wlEventLoop))
+        return;
 
     xcb_atom_t selection_atom = HYPRATOMS["CLIPBOARD"];
     if (&m_selection == &XWayland::xwayland()->m_wm->m_primarySelection)
@@ -88,9 +98,6 @@ void CXDataSource::send(const std::string& mime, CFileDescriptor fd) {
 
     xcb_flush(XWayland::xwayland()->m_wm->getConnection());
 
-    //TODO: make CFileDescriptor setflags take SETFL as well
-    fcntl(fd.get(), F_SETFL, O_WRONLY | O_NONBLOCK);
-    transfer->wlFD = std::move(fd);
     m_selection.transfers.emplace_back(std::move(transfer));
 }
 
@@ -99,7 +106,15 @@ void CXDataSource::accepted(const std::string& mime) {
 }
 
 void CXDataSource::cancelled() {
-    LOG(Log::DEBUG, "[XDataSource] cancelled is a stub");
+    // An offer can outlive its XWM. Only cancel requests for this live source.
+    if (!XWayland::xwayland() || !XWayland::xwayland()->m_wm)
+        return;
+
+    auto& wm = *XWayland::xwayland()->m_wm;
+    for (auto* sel : {&wm.m_clipboard, &wm.m_primarySelection, &wm.m_dndSelection}) {
+        if (sel->dataSource.get() == this)
+            sel->cancelPendingIncoming();
+    }
 }
 
 void CXDataSource::error(uint32_t code, const std::string& msg) {
