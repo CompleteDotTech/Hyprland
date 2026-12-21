@@ -458,8 +458,10 @@ uint32_t CXDGToplevelResource::setResizing(bool resizing) {
 }
 
 uint32_t CXDGToplevelResource::setSuspeneded(bool sus) {
+    // Before v6 there is no suspended state to send. A bare surface configure
+    // can make older clients drop the toplevel state they last received.
     if (m_resource->version() < 6)
-        return m_owner->scheduleConfigure(); // SUSPENDED is since 6
+        return m_owner->m_scheduledSerial;
 
     bool set = std::ranges::find(m_pendingApply.states, XDG_TOPLEVEL_STATE_SUSPENDED) != m_pendingApply.states.end();
 

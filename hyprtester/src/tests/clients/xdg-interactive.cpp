@@ -39,6 +39,7 @@ namespace {
         int      buttonPresses      = 0;
         bool     resizing           = false;
         bool     fullscreen         = false;
+        int      bareConfigures     = 0;
     };
 
     class CClient {
@@ -352,8 +353,9 @@ std::optional<SStatus> CClient::status() {
     const auto PRESSES    = statusValue(*LINE, "button_presses");
     const auto RESIZING   = statusValue(*LINE, "resizing");
     const auto FULLSCREEN = statusValue(*LINE, "fullscreen");
+    const auto BARE       = statusValue(*LINE, "bare_configures");
 
-    if (!LEAVE || !MOTION || !BUTTON || !PRESSES || !RESIZING || !FULLSCREEN)
+    if (!LEAVE || !MOTION || !BUTTON || !PRESSES || !RESIZING || !FULLSCREEN || !BARE)
         return std::nullopt;
 
     return SStatus{
@@ -363,6 +365,7 @@ std::optional<SStatus> CClient::status() {
         .buttonPresses      = *PRESSES,
         .resizing           = *RESIZING == 1,
         .fullscreen         = *FULLSCREEN == 1,
+        .bareConfigures     = *BARE,
     };
 }
 
@@ -531,6 +534,31 @@ TEST_CASE(xdgInteractive) {
 
     client.reset();
     Tests::killAllWindows();
+}
+
+TEST_CASE(xdgLegacySuspensionSkipsBareConfigure) {
+    Hyprutils::Utils::CScopeGuard workspaceGuard = {[]() { getFromSocket("/dispatch hl.dsp.focus({ workspace = '1' })"); }};
+
+    std::optional<CClient>        client;
+    try {
+        client.emplace();
+    } catch (...) { FAIL_TEST("Couldn't start the xdg-interactive client"); }
+
+    // This client binds xdg_wm_base v1. Keep focus on its child so an activation
+    // configure cannot mask an empty configure on the parent.
+    ASSERT(client->createChild(), true);
+    Tests::waitUntilWindowsN(2);
+    OK(getFromSocket("/dispatch hl.dsp.focus({ window = 'class:xdg-interactive-child' })"));
+    const auto BEFORE = client->status();
+    ASSERT(BEFORE.has_value(), true);
+
+    OK(getFromSocket("/dispatch hl.dsp.focus({ workspace = '101' })"));
+    ASSERT_CONTAINS(Tests::clientBlockForClass("xdg-interactive"), "suspended: 1");
+    OK(getFromSocket("/dispatch hl.dsp.focus({ workspace = '1' })"));
+    ASSERT_CONTAINS(Tests::clientBlockForClass("xdg-interactive"), "suspended: 0");
+    const auto AFTER = client->status();
+    ASSERT(AFTER.has_value(), true);
+    EXPECT(AFTER->bareConfigures, BEFORE->bareConfigures);
 }
 
 TEST_CASE(xdgInteractiveMaximizeToggle) {

@@ -64,6 +64,8 @@ struct SWlState {
     bool                           requestActive      = false;
     bool                           resizing           = false;
     bool                           fullscreen         = false;
+    bool                           toplevelConfigured = false;
+    uint32_t                       bareConfigures     = 0;
     uint32_t                       leaveAfterRequest  = 0;
     uint32_t                       motionAfterRequest = 0;
     uint32_t                       buttonPresses      = 0;
@@ -233,6 +235,7 @@ static bool setupToplevel(SWlState& state) {
     state.xdgToplevel->setClose([&](CCXdgToplevel* p) { shouldExit = true; });
 
     state.xdgToplevel->setConfigure([&](CCXdgToplevel* p, int32_t w, int32_t h, wl_array* arr) {
+        state.toplevelConfigured = true;
         if (w > 0)
             state.geom.x = w;
         if (h > 0)
@@ -250,6 +253,10 @@ static bool setupToplevel(SWlState& state) {
     });
 
     state.xdgSurf->setConfigure([&](CCXdgSurface* p, uint32_t serial) {
+        if (!state.toplevelConfigured)
+            ++state.bareConfigures;
+        state.toplevelConfigured = false;
+
         if (!state.shm.buffer)
             debugLog("xdgSurf configure but no buf made yet?");
 
@@ -448,8 +455,8 @@ static void parseRequest(SWlState& state, std::string req) {
             return;
         }
 
-        clientLog("status leave={} motion_after_request={} last_button={} button_presses={} resizing={} fullscreen={}", state.leaveAfterRequest, state.motionAfterRequest,
-                  state.lastButtonSerial, state.buttonPresses, state.resizing ? 1 : 0, state.fullscreen ? 1 : 0);
+        clientLog("status leave={} motion_after_request={} last_button={} button_presses={} resizing={} fullscreen={} bare_configures={}", state.leaveAfterRequest,
+                  state.motionAfterRequest, state.lastButtonSerial, state.buttonPresses, state.resizing ? 1 : 0, state.fullscreen ? 1 : 0, state.bareConfigures);
     }
 }
 
