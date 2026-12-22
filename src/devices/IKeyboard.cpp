@@ -432,6 +432,7 @@ bool IKeyboard::updateModifiersState() {
 }
 
 void IKeyboard::updateXkbStateWithKey(uint32_t xkbKey, bool pressed) {
+    const auto PREVIOUSLOCKS = m_modifiersState.locked;
     xkb_state_update_key(m_xkbState, xkbKey, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
 
     if (updateModifiersState()) {
@@ -439,10 +440,11 @@ void IKeyboard::updateXkbStateWithKey(uint32_t xkbKey, bool pressed) {
             xkb_state_update_mask(m_xkbSymState, 0, 0, 0, 0, 0, m_modifiersState.group);
 
         m_keyboardEvents.modifiers.emit(SModifiersEvent{
-            .depressed = m_modifiersState.depressed,
-            .latched   = m_modifiersState.latched,
-            .locked    = m_modifiersState.locked,
-            .group     = m_modifiersState.group,
+            .depressed         = m_modifiersState.depressed,
+            .latched           = m_modifiersState.latched,
+            .locked            = m_modifiersState.locked,
+            .group             = m_modifiersState.group,
+            .locksChangedByKey = PREVIOUSLOCKS ^ m_modifiersState.locked,
         });
     }
 }
