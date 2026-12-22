@@ -15,6 +15,7 @@
 #include <cstdint>
 
 struct wl_event_source;
+struct wl_event_loop;
 class CXWaylandSurfaceResource;
 class CWLDataDeviceProtocol;
 
@@ -25,24 +26,26 @@ namespace XWayland {
         ~SXTransfer();
 
         SXSelection&                   selection;
-        bool                           out = true;
-
-        bool                           incremental   = false;
-        bool                           flushOnDelete = false;
-        bool                           propertySet   = false;
+        bool                           incremental = false;
 
         Hyprutils::OS::CFileDescriptor wlFD;
-        wl_event_source*               eventSource = nullptr;
+        wl_event_source*               eventSource   = nullptr;
+        wl_event_source*               timeoutSource = nullptr;
 
         std::vector<uint8_t>           data;
 
-        xcb_selection_request_event_t  request;
+        xcb_selection_request_event_t  request = {};
 
         int                            propertyStart  = 0;
         xcb_get_property_reply_t*      propertyReply  = nullptr;
         xcb_window_t                   incomingWindow = 0;
 
-        bool                           getIncomingSelectionProp(bool erase);
+        xcb_window_t                   ownerWindow = 0;
+
+        bool                           watch(wl_event_loop* loop);
+        bool                           resetTimeout();
+        bool                           readProperty();
+        bool                           writeToClient();
     };
 
     struct SXSelection {
@@ -56,7 +59,8 @@ namespace XWayland {
         void             onKeyboardFocus();
         bool             sendData(xcb_selection_request_event_t* e, std::string mime);
         int              onRead(int fd, uint32_t mask);
-        int              onWrite();
+        SXTransfer*      incomingTransfer(xcb_window_t requestor);
+        void             cancelPendingIncoming();
         void             removeTransfer(xcb_window_t window);
 
         struct {
@@ -179,7 +183,6 @@ namespace XWayland {
         xcb_atom_t   mimeToAtom(const std::string& mime);
         std::string  mimeFromAtom(xcb_atom_t atom);
         void         setClipboardToWayland(SXSelection& sel);
-        void         getTransferData(SXSelection& sel);
         std::string  getAtomName(uint32_t atom);
         void         readProp(SP<CXWaylandSurface> XSURF, uint32_t atom, xcb_get_property_reply_t* reply);
 

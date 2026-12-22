@@ -16,4 +16,5 @@ TEST_CASE(xwaylandSelectionSourceGuard) {
     EXPECT_OK(getFromSocket("/eval hl.plugin.test.expect_xwayland_selection_guard('clipboard', false)"));
     EXPECT_OK(getFromSocket("/eval hl.plugin.test.expect_xwayland_selection_guard('primary', false)"));
     EXPECT_OK(getFromSocket("/eval hl.plugin.test.expect_xwayland_selection_guard('dnd', true)"));
+    EXPECT_OK(getFromSocket("/eval hl.plugin.test.expect_xwayland_transfers()"));
 }

@@ -30,13 +30,12 @@ using namespace Hyprutils::OS;
 using namespace XWayland;
 
 #define XCB_EVENT_RESPONSE_TYPE_MASK 0x7f
-constexpr size_t INCR_CHUNK_SIZE = 64ul * 1024;
+constexpr size_t INCR_CHUNK_SIZE     = 64ul * 1024;
+constexpr int    TRANSFER_TIMEOUT_MS = 10000;
 
 static int       onX11Event(int fd, uint32_t mask, void* data) {
     return XWayland::xwayland()->m_wm->onEvent(fd, mask);
 }
-
-static int writeDataSource(int fd, uint32_t mask, void* data);
 
 struct SFreeDeleter {
     void operator()(void* ptr) const {
@@ -391,17 +390,14 @@ void CXWM::readProp(SP<CXWaylandSurface> XSURF, uint32_t atom, xcb_get_property_
 void CXWM::handlePropertyNotify(xcb_property_notify_event_t* e) {
     const auto XSURF = windowForXID(e->window);
 
-    if (!XSURF) {
-        removeTransfersForWindow(e->window);
+    if (!XSURF)
         return;
-    }
 
     xcb_get_property_cookie_t             cookie = xcb_get_property(getConnection(), 0, XSURF->m_xID, e->atom, XCB_ATOM_ANY, 0, 2048);
     XCBReplyPtr<xcb_get_property_reply_t> reply(xcb_get_property_reply(getConnection(), cookie, nullptr));
 
     if (!reply) {
         LOG(Log::ERR, "[xwm] Failed to read property notify cookie for window {}", e->window);
-        removeTransfersForWindow(e->window);
         return;
     }
 
@@ -689,50 +685,38 @@ void CXWM::handleSelectionNotify(xcb_selection_notify_event_t* e) {
         return;
     }
 
-    if (e->property == XCB_ATOM_NONE) {
-        auto it = std::ranges::find_if(sel->transfers, [](const auto& t) { return !t->propertyReply; });
-        if (it != sel->transfers.end()) {
-            LOG(Log::TRACE, "[xwm] converting selection failed");
-            sel->transfers.erase(it);
-        }
-    } else if (e->target == HYPRATOMS["TARGETS"]) {
+    if (e->requestor == sel->window) {
+        if (e->target != HYPRATOMS["TARGETS"] || e->property != HYPRATOMS["_WL_SELECTION"])
+            return;
+
         if (!m_focusedSurface) {
             LOG(Log::TRACE, "[xwm] denying access to write to clipboard because no X client is in focus");
             return;
         }
 
         setClipboardToWayland(*sel);
-    } else if (!sel->transfers.empty())
-        getTransferData(*sel);
+        return;
+    }
+
+    // Each conversion has a private requestor. Replies need not arrive in order.
+    auto* transfer = sel->incomingTransfer(e->requestor);
+    if (!transfer || transfer->incremental || transfer->propertyReply)
+        return;
+
+    if (e->property != HYPRATOMS["_WL_SELECTION"] || !transfer->readProperty())
+        sel->removeTransfer(e->requestor);
 }
 
 bool CXWM::handleSelectionPropertyNotify(xcb_property_notify_event_t* e) {
     for (auto* sel : {&m_clipboard, &m_primarySelection, &m_dndSelection}) {
-        auto it = std::ranges::find_if(sel->transfers, [e](const auto& t) { return t->incomingWindow == e->window; });
-        if (it == sel->transfers.end())
+        auto* transfer = sel->incomingTransfer(e->window);
+        if (!transfer)
             continue;
 
-        auto& transfer = *it;
-
-        if (e->state == XCB_PROPERTY_NEW_VALUE) {
-            if (!transfer->incremental) {
-                getTransferData(*sel);
-                return true;
-            }
-
-            if (!transfer->getIncomingSelectionProp(true) || xcb_get_property_value_length(transfer->propertyReply) == 0) {
-                sel->transfers.erase(it);
-                return true;
-            }
-
-            int result = sel->onWrite();
-
-            if (result == 1 && !transfer->eventSource) {
-                transfer->eventSource = wl_event_loop_add_fd(Core::compositor()->m_wlEventLoop, transfer->wlFD.get(), WL_EVENT_WRITABLE, ::writeDataSource, sel);
-            }
-        } else if (e->state == XCB_PROPERTY_DELETE) {
-            getTransferData(*sel);
-        }
+        // SelectionNotify starts the transfer. Only INCR chunks follow via
+        // PropertyNotify, and a delete is our own acknowledgement.
+        if (e->atom == HYPRATOMS["_WL_SELECTION"] && e->state == XCB_PROPERTY_NEW_VALUE && transfer->incremental && !transfer->propertyReply && !transfer->readProperty())
+            sel->removeTransfer(e->window);
         return true;
     }
 
@@ -837,6 +821,9 @@ bool CXWM::handleSelectionXFixesNotify(xcb_xfixes_selection_notify_event_t* e) {
 
     if (sel == &m_dndSelection)
         return true;
+
+    if (sel->owner && sel->owner != e->owner)
+        sel->cancelPendingIncoming();
 
     if (e->owner == XCB_WINDOW_NONE) {
         if (sel->owner != sel->window) {
@@ -1374,69 +1361,6 @@ void CXWM::setClipboardToWayland(SXSelection& sel) {
         Seat::mgr()->setCurrentPrimarySelection(sel.dataSource);
 }
 
-static int writeDataSource(int fd, uint32_t mask, void* data) {
-    auto selection = sc<SXSelection*>(data);
-    return selection->onWrite();
-}
-
-void CXWM::getTransferData(SXSelection& sel) {
-    LOG(Log::DEBUG, "[xwm] getTransferData");
-
-    auto it = std::ranges::find_if(sel.transfers, [](const auto& t) { return !t->propertyReply; });
-    if (it == sel.transfers.end()) {
-        LOG(Log::ERR, "[xwm] No pending transfer found");
-        return;
-    }
-
-    auto& transfer = *it;
-    if (!transfer || !transfer->incomingWindow) {
-        LOG(Log::ERR, "[xwm] Invalid transfer state");
-        sel.transfers.erase(it);
-        return;
-    }
-
-    if (!transfer->getIncomingSelectionProp(true)) {
-        LOG(Log::ERR, "[xwm] Failed to get property data");
-        sel.transfers.erase(it);
-        return;
-    }
-
-    if (!transfer->propertyReply) {
-        LOG(Log::ERR, "[xwm] No property reply");
-        sel.transfers.erase(it);
-        return;
-    }
-
-    if (transfer->propertyReply->type == HYPRATOMS["INCR"]) {
-        transfer->incremental   = true;
-        transfer->propertyStart = 0;
-        free(transfer->propertyReply); // NOLINT(cppcoreguidelines-no-malloc)
-        transfer->propertyReply = nullptr;
-        return;
-    }
-
-    // Store window ID before onWrite() - transfer may be erased during the call
-    const xcb_window_t targetWindow = transfer->incomingWindow;
-    int                writeResult  = sel.onWrite();
-
-    if (writeResult != 1)
-        return;
-
-    // Re-find the transfer by window ID (safe after potential vector modification)
-    auto updatedIt = std::ranges::find_if(sel.transfers, [targetWindow](const auto& t) { return t->incomingWindow == targetWindow; });
-    if (updatedIt == sel.transfers.end())
-        return;
-
-    auto& updatedTransfer = *updatedIt;
-    if (!updatedTransfer)
-        return;
-
-    if (updatedTransfer->eventSource || updatedTransfer->wlFD.get() == -1)
-        return;
-
-    updatedTransfer->eventSource = wl_event_loop_add_fd(Core::compositor()->m_wlEventLoop, updatedTransfer->wlFD.get(), WL_EVENT_WRITABLE, ::writeDataSource, &sel);
-}
-
 void CXWM::setCursor(unsigned char* pixData, uint32_t stride, const Vector2D& size, const Vector2D& hotspot) {
     if (!m_renderFormatID) {
         LOG(Log::ERR, "[xwm] can't set cursor: no render format");
@@ -1576,8 +1500,10 @@ int SXSelection::onRead(int fd, uint32_t mask) {
         xcb_flush(conn);
         XWayland::xwayland()->m_wm->selectionSendNotify(&transfer->request, true);
         transfers.erase(it);
-    } else
-        LOG(Log::DEBUG, "[xwm] Received {} bytes, awaiting more...", bytesRead);
+    } else if (!transfer->resetTimeout()) {
+        XWayland::xwayland()->m_wm->selectionSendNotify(&transfer->request, false);
+        transfers.erase(it);
+    }
 
     return 1;
 }
@@ -1684,88 +1610,147 @@ bool SXSelection::sendData(xcb_selection_request_event_t* e, std::string mime) {
 
     LOG(Log::DEBUG, "[xwm] sending wayland selection to xwayland with mime {}, target {}, fds {} {}", mime, e->target, p[0], p[1]);
 
-    selection->send(mime, CFileDescriptor{p[1]});
+    CFileDescriptor writer{p[1]};
+    if (!transfer->watch(Core::compositor()->m_wlEventLoop))
+        return false;
 
-    transfer->eventSource = wl_event_loop_add_fd(Core::compositor()->m_wlEventLoop, transfer->wlFD.get(), WL_EVENT_READABLE, ::readDataSource, this);
-
+    selection->send(mime, std::move(writer));
     transfers.emplace_back(std::move(transfer));
     return true;
 }
 
-int SXSelection::onWrite() {
-    auto it = std::ranges::find_if(transfers, [](const auto& t) { return t->propertyReply; });
-    if (it == transfers.end()) {
-        LOG(Log::ERR, "[xwm] No transfer with property data found");
-        return 0;
-    }
+SXTransfer* SXSelection::incomingTransfer(xcb_window_t requestor) {
+    if (!requestor)
+        return nullptr;
 
-    auto&   transfer  = *it;
-    char*   property  = sc<char*>(xcb_get_property_value(transfer->propertyReply));
-    int     remainder = xcb_get_property_value_length(transfer->propertyReply) - transfer->propertyStart;
+    const auto IT = std::ranges::find_if(transfers, [requestor](const auto& t) { return t->incomingWindow == requestor; });
+    return IT == transfers.end() ? nullptr : (*IT).get();
+}
 
-    ssize_t len = write(transfer->wlFD.get(), property + transfer->propertyStart, remainder);
-    if (len == -1) {
-        if (errno == EAGAIN)
-            return 1;
-        LOG(Log::ERR, "[xwm] write died in transfer get");
-        transfers.erase(it);
-        return 0;
-    }
-
-    if (len < remainder) {
-        transfer->propertyStart += len;
-        LOG(Log::DEBUG, "[xwm] wl client read partially: len {}", len);
-    } else {
-        LOG(Log::DEBUG, "[xwm] cb transfer to wl client complete, read {} bytes", len);
-        if (!transfer->incremental) {
-            transfers.erase(it);
-            return 0;
-        } else {
-            free(transfer->propertyReply); // NOLINT(cppcoreguidelines-no-malloc)
-            transfer->propertyReply = nullptr;
-            transfer->propertyStart = 0;
-            if (transfer->eventSource) {
-                wl_event_source_remove(transfer->eventSource);
-                transfer->eventSource = nullptr;
-            }
-            return 0;
-        }
-    }
-
-    return 1;
+void SXSelection::cancelPendingIncoming() {
+    // Once the conversion has started, the owner may finish sending its data
+    // even after losing ownership. Keep buffered and incremental transfers.
+    std::erase_if(transfers, [](const auto& t) { return t->incomingWindow && !t->propertyReply && !t->incremental; });
 }
 
 void SXSelection::removeTransfer(xcb_window_t window) {
-    std::erase_if(transfers, [window](const auto& t) { return t->incomingWindow == window; });
+    std::erase_if(transfers, [window](const auto& t) { return window && t->incomingWindow == window; });
 }
 
 void CXWM::removeTransfersForWindow(xcb_window_t window) {
-    m_clipboard.removeTransfer(window);
-    m_primarySelection.removeTransfer(window);
-    m_dndSelection.removeTransfer(window);
+    for (auto* sel : {&m_clipboard, &m_primarySelection, &m_dndSelection}) {
+        std::erase_if(sel->transfers, [window](const auto& t) {
+            if (!t->incomingWindow)
+                return t->request.requestor == window;
+            if (t->incomingWindow == window) {
+                t->incomingWindow = 0; // already destroyed
+                return true;
+            }
+            return t->ownerWindow == window && !t->propertyReply;
+        });
+    }
 }
 
 SXTransfer::~SXTransfer() {
     if (eventSource)
         wl_event_source_remove(eventSource);
-    if (incomingWindow)
-        xcb_destroy_window(*XWayland::xwayland()->m_wm->m_connection, incomingWindow);
+    if (timeoutSource)
+        wl_event_source_remove(timeoutSource);
+    if (incomingWindow && XWayland::xwayland() && XWayland::xwayland()->m_wm) {
+        auto* conn = XWayland::xwayland()->m_wm->getConnection();
+        xcb_destroy_window(conn, incomingWindow);
+        xcb_flush(conn);
+    }
     if (propertyReply)
         free(propertyReply); // NOLINT(cppcoreguidelines-no-malloc)
 }
 
-bool SXTransfer::getIncomingSelectionProp(bool erase) {
-    xcb_get_property_cookie_t cookie =
-        xcb_get_property(*XWayland::xwayland()->m_wm->m_connection, erase, incomingWindow, HYPRATOMS["_WL_SELECTION"], XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1fffffff);
-
-    propertyStart = 0;
-    propertyReply = xcb_get_property_reply(*XWayland::xwayland()->m_wm->m_connection, cookie, nullptr);
-
-    if (!propertyReply) {
-        LOG(Log::ERR, "[SXTransfer] couldn't get a prop reply");
+bool SXTransfer::watch(wl_event_loop* loop) {
+    timeoutSource = wl_event_loop_add_timer(
+        loop,
+        [](void* data) {
+            auto* t = sc<SXTransfer*>(data);
+            if (!t->incomingWindow)
+                XWayland::xwayland()->m_wm->selectionSendNotify(&t->request, false);
+            std::erase_if(t->selection.transfers, [t](const auto& item) { return item.get() == t; });
+            return 0;
+        },
+        this);
+    if (!timeoutSource || !resetTimeout())
         return false;
+
+    if (!incomingWindow) {
+        eventSource = wl_event_loop_add_fd(loop, wlFD.get(), WL_EVENT_READABLE, ::readDataSource, &selection);
+        return eventSource != nullptr;
     }
 
+    // Watch for a reader going away even while the X11 owner has not replied.
+    // Non-pollable destinations (e.g. regular files) can still be written synchronously.
+    eventSource = wl_event_loop_add_fd(
+        loop, wlFD.get(), 0,
+        [](int, uint32_t mask, void* data) {
+            auto* t = sc<SXTransfer*>(data);
+            if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) || !t->writeToClient())
+                t->selection.removeTransfer(t->incomingWindow);
+            return 0;
+        },
+        this);
+    return eventSource || errno == EPERM;
+}
+
+bool SXTransfer::resetTimeout() {
+    return wl_event_source_timer_update(timeoutSource, TRANSFER_TIMEOUT_MS) == 0;
+}
+
+bool SXTransfer::readProperty() {
+    auto*      conn   = XWayland::xwayland()->m_wm->getConnection();
+    const auto COOKIE = xcb_get_property(conn, !incremental, incomingWindow, HYPRATOMS["_WL_SELECTION"], XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1fffffff);
+    propertyReply     = xcb_get_property_reply(conn, COOKIE, nullptr);
+    if (!propertyReply || propertyReply->type == XCB_ATOM_NONE || !resetTimeout())
+        return false;
+
+    if (!incremental && propertyReply->type == HYPRATOMS["INCR"]) {
+        incremental = true;
+        free(propertyReply); // NOLINT(cppcoreguidelines-no-malloc)
+        propertyReply = nullptr;
+        return true;
+    }
+
+    return xcb_get_property_value_length(propertyReply) > 0 && writeToClient();
+}
+
+bool SXTransfer::writeToClient() {
+    if (!propertyReply)
+        return true;
+
+    const auto* PROPERTY  = sc<const char*>(xcb_get_property_value(propertyReply));
+    const int   REMAINING = xcb_get_property_value_length(propertyReply) - propertyStart;
+    const auto  WRITTEN   = write(wlFD.get(), PROPERTY + propertyStart, REMAINING);
+    if (WRITTEN < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        return false;
+
+    if (WRITTEN > 0) {
+        propertyStart += WRITTEN;
+        if (!resetTimeout())
+            return false;
+    }
+
+    if (WRITTEN < REMAINING)
+        return eventSource && wl_event_source_fd_update(eventSource, WL_EVENT_WRITABLE) == 0;
+
+    if (!incremental)
+        return false;
+
+    // Deleting an INCR property asks for the next chunk. Do this only once
+    // the current one has drained, or a fast X11 owner can overwrite it.
+    free(propertyReply); // NOLINT(cppcoreguidelines-no-malloc)
+    propertyReply = nullptr;
+    propertyStart = 0;
+    if (eventSource && wl_event_source_fd_update(eventSource, 0) < 0)
+        return false;
+    auto* conn = XWayland::xwayland()->m_wm->getConnection();
+    xcb_delete_property(conn, incomingWindow, HYPRATOMS["_WL_SELECTION"]);
+    xcb_flush(conn);
     return true;
 }
 
